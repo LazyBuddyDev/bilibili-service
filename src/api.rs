@@ -11,6 +11,29 @@ thread_local! {
 pub fn take_diagnostic() -> Value {
     DIAGNOSTIC.with(|slot| slot.replace(Value::Null))
 }
+pub fn restore_diagnostic(value: Value) {
+    DIAGNOSTIC.with(|slot| *slot.borrow_mut() = value);
+}
+#[track_caller]
+pub fn failure(code: &'static str) -> &'static str {
+    boundary(code, "error_origin");
+    code
+}
+#[track_caller]
+pub fn boundary(code: &'static str, function: &'static str) {
+    let location = std::panic::Location::caller();
+    DIAGNOSTIC.with(|slot| {
+        let mut d = slot.borrow_mut();
+        if !d.is_object() { *d = json!({}); }
+        if d["exception_type"].is_null() { d["exception_type"] = json!(code); }
+        if !d["stack"].is_array() { d["stack"] = json!([]); }
+        d["stack_origin"] = json!("error_boundary");
+        let stack = d["stack"].as_array_mut().unwrap();
+        if stack.len() < 6 && (function != "error_origin" || stack.is_empty()) {
+            stack.push(json!({"file":location.file().rsplit(['/', '\\']).next().unwrap_or("unknown.rs"),"function":function,"line":location.line()}));
+        }
+    });
+}
 pub type Result<T> = std::result::Result<T, &'static str>;
 pub const UA: &str = "Mozilla/5.0";
 pub const REFERER: &str = "https://www.bilibili.com/";
@@ -30,6 +53,7 @@ pub fn agent() -> ureq::Agent {
         .build()
         .new_agent()
 }
+#[track_caller]
 pub fn error(e: ureq::Error) -> &'static str {
     DIAGNOSTIC.with(|slot| {
         let mut d = slot.borrow_mut();
@@ -51,7 +75,7 @@ pub fn error(e: ureq::Error) -> &'static str {
         };
         d["exception_type"] = json!(category);
     });
-    match e {
+    let code = match e {
         ureq::Error::StatusCode(401 | 403) | ureq::Error::TooManyRedirects => {
             "source_access_denied"
         }
@@ -65,11 +89,12 @@ pub fn error(e: ureq::Error) -> &'static str {
         ureq::Error::Timeout(_) => "source_timeout",
         ureq::Error::BodyExceedsLimit(_) => "source_response_too_large",
         _ => "source_network_failed",
-    }
+    };
+    failure(code)
 }
 pub fn cancelled(cancel: &AtomicBool) -> Result<()> {
     if cancel.load(Ordering::Acquire) {
-        Err("cancelled")
+        Err(failure("cancelled"))
     } else {
         Ok(())
     }
@@ -98,7 +123,7 @@ pub fn get(
             | "/x/passport-login/web/qrcode/generate"
             | "/x/passport-login/web/qrcode/poll"
     ) {
-        return Err("unsupported_method");
+        return Err(failure("unsupported_method"));
     }
     DIAGNOSTIC.with(|slot| {
         *slot.borrow_mut() = json!({"stage":match path {
@@ -122,9 +147,9 @@ pub fn get(
     for (k, v) in params {
         request = request.query(*k, v);
     }
-    let mut response = request.call().map_err(error)?;
+    let mut response = request.call().map_err(|e| error(e))?;
     if response.status().is_redirection() {
-        return Err("source_access_denied");
+        return Err(failure("source_access_denied"));
     }
     let cookies = cookies(
         response
@@ -138,18 +163,22 @@ pub fn get(
         .with_config()
         .limit(2 * 1024 * 1024)
         .read_to_vec()
-        .map_err(error)?;
+        .map_err(|e| error(e))?;
     cancelled(cancel)?;
     if bytes.is_empty() {
-        return Err("source_empty_response");
+        return Err(failure("source_empty_response"));
     }
-    let v: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid_source_response")?;
-    match v["code"].as_i64().ok_or("invalid_source_response")? {
+    let v: Value =
+        serde_json::from_slice(&bytes).map_err(|_| failure("invalid_source_response"))?;
+    match v["code"]
+        .as_i64()
+        .ok_or_else(|| failure("invalid_source_response"))?
+    {
         0 => {}
         -101 if path == "/x/web-interface/nav" => {}
-        -101 => return Err("account_required"),
-        -412 | -352 => return Err("source_verification_required"),
-        _ => return Err("source_request_rejected"),
+        -101 => return Err(failure("account_required")),
+        -412 | -352 => return Err(failure("source_verification_required")),
+        _ => return Err(failure("source_request_rejected")),
     }
     Ok((v, cookies))
 }
@@ -169,7 +198,7 @@ fn cookies<'a>(values: impl Iterator<Item = &'a str>) -> Result<String> {
                     .bytes()
                     .all(|b| b.is_ascii_graphic() && !b";\r\n".contains(&b))
             {
-                return Err("invalid_source_response");
+                return Err(failure("invalid_source_response"));
             }
             out.insert(name, value);
         }
@@ -180,7 +209,7 @@ fn cookies<'a>(values: impl Iterator<Item = &'a str>) -> Result<String> {
         .collect::<Vec<_>>()
         .join("; ");
     if s.len() > 4096 {
-        return Err("invalid_source_response");
+        return Err(failure("invalid_source_response"));
     }
     Ok(s)
 }
@@ -193,7 +222,7 @@ pub fn text<'a>(v: &'a Value, key: &str, max: usize) -> Result<&'a str> {
                     .chars()
                     .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
         })
-        .ok_or("invalid_source_response")
+        .ok_or_else(|| failure("invalid_source_response"))
 }
 pub fn bvid(s: &str) -> bool {
     s.len() == 12 && s.starts_with("BV") && s.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -235,13 +264,13 @@ pub fn wbi(cookie: &str, cancel: &AtomicBool) -> Result<String> {
     let img = &v["data"]["wbi_img"];
     let mut all = String::new();
     for k in ["img_url", "sub_url"] {
-        let url = text(img, k, 1024).map_err(|_| "wbi_key_unavailable")?;
+        let url = text(img, k, 1024).map_err(|_| failure("wbi_key_unavailable"))?;
         let name = url
             .rsplit('/')
             .next()
             .and_then(|s| s.split('.').next())
             .filter(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()))
-            .ok_or("invalid_source_response")?;
+            .ok_or_else(|| failure("invalid_source_response"))?;
         all.push_str(name);
     }
     let table = [
@@ -263,7 +292,7 @@ pub fn signed(
     let key = wbi(cookie, cancel)?;
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| "clock_failed")?
+        .map_err(|_| failure("clock_failed"))?
         .as_secs();
     Ok(get(path, &sign(p, &key, ts), cookie, cancel)?.0["data"].clone())
 }
@@ -273,7 +302,7 @@ pub fn search(query: &str, page: u64, cookie: &str, cancel: &AtomicBool) -> Resu
         || query.chars().any(char::is_control)
         || !(1..=1000).contains(&page)
     {
-        return Err("invalid_arguments");
+        return Err(failure("invalid_arguments"));
     }
     let data = signed(
         "/x/web-interface/wbi/search/type",
@@ -291,31 +320,31 @@ fn decode_search(data: &Value, page: u64) -> Result<Value> {
     let items = data["result"]
         .as_array()
         .filter(|a| a.len() <= 50)
-        .ok_or("invalid_source_response")?;
+        .ok_or_else(|| failure("invalid_source_response"))?;
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for i in items {
         if i["type"] != "video" {
             continue;
         }
-        let id = text(i, "bvid", 12).map_err(|_| "invalid_search_video_id")?;
+        let id = text(i, "bvid", 12).map_err(|_| failure("invalid_search_video_id"))?;
         if !bvid(id) {
-            return Err("invalid_search_video_id");
+            return Err(failure("invalid_search_video_id"));
         }
         if !seen.insert(id) {
             continue;
         }
-        let raw = text(i, "title", 2000).map_err(|_| "invalid_search_title")?;
+        let raw = text(i, "title", 2000).map_err(|_| failure("invalid_search_title"))?;
         let title = scraper::Html::parse_fragment(raw)
             .root_element()
             .text()
             .collect::<String>();
-        out.push(json!({"id":id,"title":title,"author":text(i,"author",200).map_err(|_|"invalid_search_author")?,"duration":text(i,"duration",32).map_err(|_|"invalid_search_duration")?}));
+        out.push(json!({"id":id,"title":title,"author":text(i,"author",200).map_err(|_| failure("invalid_search_author"))?,"duration":text(i,"duration",32).map_err(|_| failure("invalid_search_duration"))?}));
     }
     let pages = data["numPages"]
         .as_u64()
         .filter(|n| *n <= 1000)
-        .ok_or("invalid_source_response")?;
+        .ok_or_else(|| failure("invalid_source_response"))?;
     Ok(json!({"items":out,"page":page,"has_more":page<pages}))
 }
 pub struct Media {
@@ -335,7 +364,7 @@ pub fn media(
     cancel: &AtomicBool,
 ) -> Result<Media> {
     if !bvid(id) {
-        return Err("invalid_arguments");
+        return Err(failure("invalid_arguments"));
     }
     let (v, _) = get(
         "/x/web-interface/view",
@@ -345,7 +374,7 @@ pub fn media(
     )?;
     let view = &v["data"];
     if view["bvid"] != id {
-        return Err("invalid_source_response");
+        return Err(failure("invalid_source_response"));
     }
     let page = view["pages"]
         .as_array()
@@ -355,15 +384,15 @@ pub fn media(
                 .find(|p| p["cid"].as_u64().is_some_and(|n| n.to_string() == cid)),
             None => a.first(),
         })
-        .ok_or("invalid_episode")?;
+        .ok_or_else(|| failure("invalid_episode"))?;
     let cid = page["cid"]
         .as_u64()
-        .ok_or("invalid_source_response")?
+        .ok_or_else(|| failure("invalid_source_response"))?
         .to_string();
     let duration = page["duration"]
         .as_f64()
         .filter(|n| *n > 0. && *n <= 86400.)
-        .ok_or("invalid_source_response")?;
+        .ok_or_else(|| failure("invalid_source_response"))?;
     let d = signed(
         "/x/player/wbi/playurl",
         vec![
@@ -378,27 +407,36 @@ pub fn media(
         cancel,
     )?;
     if d["is_preview"] == true || d["is_preview"] == 1 {
-        return Err("source_incomplete_media");
+        return Err(failure("source_incomplete_media"));
     }
-    if (d["timelength"].as_f64().ok_or("invalid_source_response")? / 1000. - duration).abs() > 3. {
-        return Err("source_incomplete_media");
+    if (d["timelength"]
+        .as_f64()
+        .ok_or_else(|| failure("invalid_source_response"))?
+        / 1000.
+        - duration)
+        .abs()
+        > 3.
+    {
+        return Err(failure("source_incomplete_media"));
     }
     let durl = d["durl"]
         .as_array()
         .filter(|a| a.len() == 1)
-        .ok_or("unsupported_media_format")?;
+        .ok_or_else(|| failure("unsupported_media_format"))?;
     let src = &durl[0];
     let url = media_url(src)?;
     let size = src["size"]
         .as_u64()
         .filter(|n| *n > 0 && *n <= 16 * 1024 * 1024 * 1024)
-        .ok_or("invalid_source_response")?;
+        .ok_or_else(|| failure("invalid_source_response"))?;
     Ok(Media {
         url,
         size,
         title: text(view, "title", 300)?.into(),
         duration,
-        quality: d["quality"].as_u64().ok_or("invalid_source_response")?,
+        quality: d["quality"]
+            .as_u64()
+            .ok_or_else(|| failure("invalid_source_response"))?,
         bvid: id.into(),
         cid,
         entries: crate::feed::entries(view)?,
@@ -413,18 +451,18 @@ fn media_url(src: &Value) -> Result<String> {
         let backups = backups
             .as_array()
             .filter(|a| a.len() <= 8)
-            .ok_or("invalid_source_response")?;
+            .ok_or_else(|| failure("invalid_source_response"))?;
         for value in backups {
             let url = value
                 .as_str()
                 .filter(|s| s.len() <= 8192)
-                .ok_or("invalid_source_response")?;
+                .ok_or_else(|| failure("invalid_source_response"))?;
             if cdn(url) {
                 return Ok(url.into());
             }
         }
     }
-    Err("source_cdn_rejected")
+    Err(failure("source_cdn_rejected"))
 }
 pub fn cdn(url: &str) -> bool {
     url.parse::<ureq::http::Uri>().is_ok_and(|u| {
@@ -438,7 +476,7 @@ pub fn cdn(url: &str) -> bool {
 pub fn identity(cookie: &str, cancel: &AtomicBool) -> Result<String> {
     let (v, _) = get("/x/web-interface/nav", &[], cookie, cancel)?;
     if v["code"] != 0 || v["data"]["isLogin"] != true {
-        return Err("account_expired");
+        return Err(failure("account_expired"));
     }
     Ok(text(&v["data"], "uname", 200)?.into())
 }
@@ -460,10 +498,10 @@ pub fn qr(cancel: &AtomicBool) -> Result<(String, String)> {
                     .is_some_and(|a| a.port_u16().is_none() && !a.as_str().contains('@'))
         })
     {
-        return Err("invalid_source_response");
+        return Err(failure("invalid_source_response"));
     }
     let qr = qrcodegen::QrCode::encode_text(url, qrcodegen::QrCodeEcc::Medium)
-        .map_err(|_| "qr_failed")?;
+        .map_err(|_| failure("qr_failed"))?;
     let n = qr.size() + 8;
     let mut svg = format!(
         "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 {n} {n}' shape-rendering='crispEdges'><path fill='white' d='M0 0h{n}v{n}H0z'/><path fill='black' d='"
@@ -498,15 +536,15 @@ pub fn poll(key: &str, cancel: &AtomicBool) -> Result<Login> {
     match v["data"]["code"].as_i64() {
         Some(86101) => Ok(Login::Pending("pending")),
         Some(86090) => Ok(Login::Pending("scanned")),
-        Some(86038) => Err("qr_expired"),
+        Some(86038) => Err(failure("qr_expired")),
         Some(0) => {
             if !cookie.contains("SESSDATA=") {
-                return Err("invalid_source_response");
+                return Err(failure("invalid_source_response"));
             }
             let name = identity(&cookie, cancel)?;
             Ok(Login::Confirmed { cookie, name })
         }
-        _ => Err("invalid_source_response"),
+        _ => Err(failure("invalid_source_response")),
     }
 }
 

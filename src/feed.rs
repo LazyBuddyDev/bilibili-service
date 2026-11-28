@@ -8,14 +8,14 @@ pub fn cursor(s: &str) -> bool {
 fn array(v: &Value, max: usize) -> Result<&Vec<Value>> {
     v.as_array()
         .filter(|a| a.len() <= max)
-        .ok_or("invalid_source_response")
+        .ok_or_else(|| api::failure("invalid_source_response"))
 }
 fn seconds(n: u64) -> String {
     format!("{}:{:02}", n / 60, n % 60)
 }
 fn card(id: &str, title: &str, author: &str, duration: String) -> Result<Value> {
     if !api::bvid(id) {
-        return Err("invalid_source_response");
+        return Err(api::failure("invalid_source_response"));
     }
     Ok(json!({"id":id,"title":title,"author":author,"duration":duration}))
 }
@@ -50,17 +50,21 @@ fn decode_recommend(data: &Value) -> Result<Value> {
             id,
             api::text(i, "title", 300)?,
             api::text(&i["owner"], "name", 200)?,
-            seconds(i["duration"].as_u64().ok_or("invalid_source_response")?),
+            seconds(
+                i["duration"]
+                    .as_u64()
+                    .ok_or_else(|| api::failure("invalid_source_response"))?,
+            ),
         )?);
     }
     Ok(json!({"items":out,"has_more":false}))
 }
 pub fn following(offset: &str, cookie: &str, cancel: &AtomicBool) -> Result<Value> {
     if cookie.is_empty() {
-        return Err("account_required");
+        return Err(api::failure("account_required"));
     }
     if !cursor(offset) {
-        return Err("invalid_arguments");
+        return Err(api::failure("invalid_arguments"));
     }
     let mut params = vec![("type", "video".into())];
     if !offset.is_empty() {
@@ -98,11 +102,11 @@ fn decode_following(data: &Value) -> Result<Value> {
         Value::Bool(v) => *v,
         Value::Number(n) if n.as_u64() == Some(0) => false,
         Value::Number(n) if n.as_u64() == Some(1) => true,
-        _ => return Err("invalid_source_response"),
+        _ => return Err(api::failure("invalid_source_response")),
     };
     let offset = api::text(data, "offset", 128)?;
     if !cursor(offset) || more && offset.is_empty() {
-        return Err("invalid_source_response");
+        return Err(api::failure("invalid_source_response"));
     }
     Ok(json!({"items":out,"has_more":more,"offset":offset}))
 }
@@ -111,7 +115,7 @@ pub fn entries(view: &Value) -> Result<Value> {
     let title = api::text(view, "title", 300)?;
     let pages = array(&view["pages"], 2000)?;
     if pages.is_empty() {
-        return Err("invalid_source_response");
+        return Err(api::failure("invalid_source_response"));
     }
     let mut out = Vec::new();
     if pages.len() > 1 || view["ugc_season"].is_null() {
@@ -119,7 +123,7 @@ pub fn entries(view: &Value) -> Result<Value> {
             let cid = p["cid"]
                 .as_u64()
                 .filter(|n| *n > 0)
-                .ok_or("invalid_source_response")?;
+                .ok_or_else(|| api::failure("invalid_source_response"))?;
             out.push(json!({"bvid":id,"cid":cid.to_string(),"title":api::text(p,"part",300)?}));
         }
     } else {
@@ -127,16 +131,16 @@ pub fn entries(view: &Value) -> Result<Value> {
         for section in array(&season["sections"], 2000)? {
             for e in array(&section["episodes"], 2000)? {
                 if out.len() >= 2000 {
-                    return Err("catalog_too_large");
+                    return Err(api::failure("catalog_too_large"));
                 }
                 let bvid = api::text(e, "bvid", 12)?;
                 if !api::bvid(bvid) {
-                    return Err("invalid_source_response");
+                    return Err(api::failure("invalid_source_response"));
                 }
                 let cid = e["cid"]
                     .as_u64()
                     .filter(|n| *n > 0)
-                    .ok_or("invalid_source_response")?;
+                    .ok_or_else(|| api::failure("invalid_source_response"))?;
                 out.push(
                     json!({"bvid":bvid,"cid":cid.to_string(),"title":api::text(e,"title",300)?}),
                 );
@@ -151,7 +155,7 @@ pub fn entries(view: &Value) -> Result<Value> {
         .iter()
         .all(|e| seen.insert((e["bvid"].to_string(), e["cid"].to_string())))
     {
-        return Err("invalid_source_response");
+        return Err(api::failure("invalid_source_response"));
     }
     Ok(json!({"title":title,"items":out,"complete":true}))
 }

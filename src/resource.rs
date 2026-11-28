@@ -24,6 +24,21 @@ pub struct Server {
     pub current: Arc<Mutex<Option<Arc<Resource>>>>,
     stop: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
+    diagnostic: Arc<Mutex<Value>>,
+}
+fn record_failure(slot: &Mutex<Value>, code: Option<&'static str>) {
+    let d = api::take_diagnostic();
+    if code.is_none() && !d.is_object() {
+        return;
+    }
+    api::restore_diagnostic(d);
+    api::boundary(
+        code.unwrap_or("resource_failed"),
+        "resource.serve.handler_boundary",
+    );
+    let mut d = api::take_diagnostic();
+    d["stage"] = json!("media");
+    *slot.lock().unwrap() = d;
 }
 pub fn random() -> Result<String> {
     let mut b = [0u8; 32];
@@ -36,7 +51,7 @@ pub fn random() -> Result<String> {
         )
     };
     if s != 0 {
-        return Err("random_failed");
+        return Err(api::failure("random_failed"));
     }
     Ok(b.iter().map(|v| format!("{v:02x}")).collect())
 }
@@ -54,19 +69,22 @@ pub fn origin(s: &str) -> bool {
 }
 impl Server {
     pub fn new() -> Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| "resource_server_failed")?;
+        let listener =
+            TcpListener::bind("127.0.0.1:0").map_err(|_| api::failure("resource_server_failed"))?;
         listener
             .set_nonblocking(true)
-            .map_err(|_| "resource_server_failed")?;
+            .map_err(|_| api::failure("resource_server_failed"))?;
         let port = listener
             .local_addr()
-            .map_err(|_| "resource_server_failed")?
+            .map_err(|_| api::failure("resource_server_failed"))?
             .port();
         let current: Arc<Mutex<Option<Arc<Resource>>>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let state = current.clone();
         let done = stop.clone();
         let inflight = Arc::new(AtomicU64::new(0));
+        let diagnostic = Arc::new(Mutex::new(Value::Null));
+        let errors = diagnostic.clone();
         let worker = std::thread::spawn(move || {
             while !done.load(Ordering::Acquire) {
                 match listener.accept() {
@@ -78,8 +96,10 @@ impl Server {
                         }
                         let state = state.clone();
                         let count = inflight.clone();
+                        let errors = errors.clone();
                         std::thread::spawn(move || {
-                            let _ = serve(socket, port, &state);
+                            let result = serve(socket, port, &state);
+                            record_failure(&errors, result.err());
                             count.fetch_sub(1, Ordering::AcqRel);
                         });
                     }
@@ -95,6 +115,7 @@ impl Server {
             current,
             stop,
             worker: Some(worker),
+            diagnostic,
         })
     }
     pub fn open(&self, source: Media, origin: String, id: u64) -> Result<Value> {
@@ -114,14 +135,14 @@ impl Server {
         Ok(result)
     }
     fn describe(&self, r: &Resource) -> Value {
-        json!({"session":r.id,"resource":{"url":format!("http://127.0.0.1:{}/media/{}",self.port,r.token),"mime":"video/mp4"},"title":r.source.title,"bvid":r.source.bvid,"cid":r.source.cid,"duration":r.source.duration,"quality":r.source.quality,"entries":r.source.entries,"suspended":!r.active.load(Ordering::Acquire)})
+        json!({"session":r.id,"resource":{"url":format!("http://127.0.0.1:{}/media/{}",self.port,r.token),"mime":"video/mp4"},"title":r.source.title,"bvid":r.source.bvid,"cid":r.source.cid,"duration":r.source.duration,"quality":r.source.quality,"entries":r.source.entries,"suspended":!r.active.load(Ordering::Acquire),"diagnostic":self.diagnostic.lock().unwrap().take()})
     }
     pub fn control(&self, id: u64, active: bool) -> Result<Value> {
         let lock = self.current.lock().unwrap();
         let r = lock
             .as_ref()
             .filter(|r| r.id == id && !r.closed.load(Ordering::Acquire))
-            .ok_or("session_not_found")?;
+            .ok_or_else(|| api::failure("session_not_found"))?;
         r.active.store(active, Ordering::Release);
         Ok(self.describe(r))
     }
@@ -138,7 +159,9 @@ impl Server {
     }
     pub fn counters(&self) -> Value {
         let lock = self.current.lock().unwrap();
-        lock.as_ref().map(|r|json!({"requests":r.requests.load(Ordering::Acquire),"bytes":r.bytes.load(Ordering::Acquire),"entries":r.source.entries,"suspended":!r.active.load(Ordering::Acquire)})).unwrap_or(json!({"requests":0,"bytes":0,"suspended":true}))
+        let mut result = lock.as_ref().map(|r|json!({"requests":r.requests.load(Ordering::Acquire),"bytes":r.bytes.load(Ordering::Acquire),"entries":r.source.entries,"suspended":!r.active.load(Ordering::Acquire)})).unwrap_or(json!({"requests":0,"bytes":0,"suspended":true}));
+        result["diagnostic"] = self.diagnostic.lock().unwrap().take();
+        result
     }
 }
 impl Drop for Server {
@@ -151,19 +174,26 @@ impl Drop for Server {
     }
 }
 fn range(s: &str, size: u64) -> Result<(u64, u64)> {
-    let r = s.strip_prefix("bytes=").ok_or("invalid_range")?;
-    let (a, b) = r.split_once('-').ok_or("invalid_range")?;
+    let r = s
+        .strip_prefix("bytes=")
+        .ok_or_else(|| api::failure("invalid_range"))?;
+    let (a, b) = r
+        .split_once('-')
+        .ok_or_else(|| api::failure("invalid_range"))?;
     if r.contains(',') || a.is_empty() {
-        return Err("invalid_range");
+        return Err(api::failure("invalid_range"));
     }
-    let a = a.parse::<u64>().map_err(|_| "invalid_range")?;
+    let a = a
+        .parse::<u64>()
+        .map_err(|_| api::failure("invalid_range"))?;
     let b = if b.is_empty() {
         size - 1
     } else {
-        b.parse::<u64>().map_err(|_| "invalid_range")?
+        b.parse::<u64>()
+            .map_err(|_| api::failure("invalid_range"))?
     };
     if a >= size || b < a || b >= size {
-        return Err("invalid_range");
+        return Err(api::failure("invalid_range"));
     }
     Ok((a, b.min(a.saturating_add(1024 * 1024 - 1))))
 }
@@ -172,22 +202,26 @@ fn reject(s: &mut TcpStream, code: u16) -> Result<()> {
         s,
         "HTTP/1.1 {code} Rejected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     )
-    .map_err(|_| "resource_io_failed")
+    .map_err(|_| api::failure("resource_io_failed"))
 }
 fn serve(mut socket: TcpStream, port: u16, state: &Mutex<Option<Arc<Resource>>>) -> Result<()> {
     socket
         .set_read_timeout(Some(Duration::from_secs(3)))
-        .map_err(|_| "resource_io_failed")?;
+        .map_err(|_| api::failure("resource_io_failed"))?;
     socket
         .set_write_timeout(Some(Duration::from_secs(3)))
-        .map_err(|_| "resource_io_failed")?;
-    let mut reader = BufReader::new(socket.try_clone().map_err(|_| "resource_io_failed")?);
+        .map_err(|_| api::failure("resource_io_failed"))?;
+    let mut reader = BufReader::new(
+        socket
+            .try_clone()
+            .map_err(|_| api::failure("resource_io_failed"))?,
+    );
     let mut first = String::new();
     reader
         .by_ref()
         .take(4097)
         .read_line(&mut first)
-        .map_err(|_| "resource_io_failed")?;
+        .map_err(|_| api::failure("resource_io_failed"))?;
     if first.len() > 4096 {
         return reject(&mut socket, 400);
     }
@@ -203,7 +237,7 @@ fn serve(mut socket: TcpStream, port: u16, state: &Mutex<Option<Arc<Resource>>>)
             .by_ref()
             .take(8193)
             .read_line(&mut line)
-            .map_err(|_| "resource_io_failed")?;
+            .map_err(|_| api::failure("resource_io_failed"))?;
         total += line.len();
         if total > 16384 {
             return reject(&mut socket, 400);
@@ -211,7 +245,9 @@ fn serve(mut socket: TcpStream, port: u16, state: &Mutex<Option<Arc<Resource>>>)
         if line == "\r\n" {
             break;
         }
-        let (k, v) = line.split_once(':').ok_or("invalid_headers")?;
+        let (k, v) = line
+            .split_once(':')
+            .ok_or_else(|| api::failure("invalid_headers"))?;
         if headers
             .insert(k.trim().to_ascii_lowercase(), v.trim().to_string())
             .is_some()
@@ -230,7 +266,7 @@ fn serve(mut socket: TcpStream, port: u16, state: &Mutex<Option<Arc<Resource>>>)
         return reject(&mut socket, 403);
     }
     if parts[0] == "OPTIONS" {
-        return write!(socket,"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: {}\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",r.origin).map_err(|_|"resource_io_failed");
+        return write!(socket,"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: {}\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",r.origin).map_err(|_| api::failure("resource_io_failed"));
     }
     if !matches!(parts[0], "GET" | "HEAD") {
         return reject(&mut socket, 405);
@@ -249,7 +285,7 @@ fn serve(mut socket: TcpStream, port: u16, state: &Mutex<Option<Arc<Resource>>>)
         Err(_) => return reject(&mut socket, 416),
     };
     if parts[0] == "HEAD" {
-        return write!(socket,"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: {}\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",r.origin,r.source.size).map_err(|_|"resource_io_failed");
+        return write!(socket,"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: {}\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",r.origin,r.source.size).map_err(|_| api::failure("resource_io_failed"));
     }
     r.requests.fetch_add(1, Ordering::AcqRel);
     let response = api::agent()
@@ -265,6 +301,7 @@ fn serve(mut socket: TcpStream, port: u16, state: &Mutex<Option<Arc<Resource>>>)
                 r.active.store(false, Ordering::Release);
                 r.closed.store(true, Ordering::Release);
             }
+            api::error(e);
             return reject(&mut socket, 502);
         }
     };
@@ -276,20 +313,23 @@ fn serve(mut socket: TcpStream, port: u16, state: &Mutex<Option<Arc<Resource>>>)
             .and_then(|h| h.to_str().ok())
             != Some(expected.as_str())
     {
+        api::failure("invalid_media_response");
         r.active.store(false, Ordering::Release);
         return reject(&mut socket, 502);
     }
     if !r.active.load(Ordering::Acquire) || r.closed.load(Ordering::Acquire) {
         return reject(&mut socket, 423);
     }
-    write!(socket,"HTTP/1.1 206 Partial Content\r\nAccess-Control-Allow-Origin: {}\r\nAccess-Control-Expose-Headers: Content-Range\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: {expected}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",r.origin,b-a+1).map_err(|_|"resource_io_failed")?;
+    write!(socket,"HTTP/1.1 206 Partial Content\r\nAccess-Control-Allow-Origin: {}\r\nAccess-Control-Expose-Headers: Content-Range\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: {expected}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",r.origin,b-a+1).map_err(|_| api::failure("resource_io_failed"))?;
     let mut stream = response.body_mut().as_reader().take(b - a + 1);
     let mut buf = [0u8; 32768];
     loop {
         if !r.active.load(Ordering::Acquire) || r.closed.load(Ordering::Acquire) {
             break;
         }
-        let n = stream.read(&mut buf).map_err(|_| "resource_io_failed")?;
+        let n = stream
+            .read(&mut buf)
+            .map_err(|_| api::failure("resource_io_failed"))?;
         if n == 0 {
             break;
         }
@@ -298,7 +338,7 @@ fn serve(mut socket: TcpStream, port: u16, state: &Mutex<Option<Arc<Resource>>>)
         }
         socket
             .write_all(&buf[..n])
-            .map_err(|_| "resource_io_failed")?;
+            .map_err(|_| api::failure("resource_io_failed"))?;
         r.bytes.fetch_add(n as u64, Ordering::AcqRel);
     }
     Ok(())
@@ -306,6 +346,18 @@ fn serve(mut socket: TcpStream, port: u16, state: &Mutex<Option<Arc<Resource>>>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn handler_failures_are_reported_once_without_request_text() {
+        let server = Server::new().unwrap();
+        let _ = api::take_diagnostic();
+        let code = api::error(ureq::Error::ConnectProxyFailed("secret-proxy".into()));
+        record_failure(&server.diagnostic, Some(code));
+        let d = server.counters()["diagnostic"].clone();
+        assert_eq!(d["stage"], "media");
+        assert_eq!(d["exception_type"], "proxy");
+        assert!(!d.to_string().contains("secret"));
+        assert!(server.counters()["diagnostic"].is_null());
+    }
     #[test]
     fn old_sessions_cannot_control_replacements() {
         let server = Server::new().unwrap();

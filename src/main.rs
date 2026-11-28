@@ -80,7 +80,7 @@ impl Engine {
             .as_ref()
             .is_some_and(|t| t.worker.as_ref().is_some_and(|w| !w.is_finished()))
         {
-            return Err("request_busy");
+            return Err(api::failure("request_busy"));
         }
         self.cancel();
         self.next += 1;
@@ -88,6 +88,9 @@ impl Engine {
         let c = cancel.clone();
         let worker = std::thread::spawn(move || {
             let result = work(c);
+            if let Err(code) = &result {
+                api::boundary(code, "Engine.begin.worker_boundary");
+            }
             (result, api::take_diagnostic())
         });
         self.task = Some(Task {
@@ -105,7 +108,7 @@ impl Engine {
             .task
             .as_mut()
             .filter(|t| t.id == id)
-            .ok_or("job_not_found")?;
+            .ok_or_else(|| api::failure("job_not_found"))?;
         if t.cancel.load(Ordering::Acquire) {
             return Ok(json!({"job":id,"status":"cancelled"}));
         }
@@ -118,7 +121,7 @@ impl Engine {
                 .take()
                 .unwrap()
                 .join()
-                .unwrap_or((Err("service_worker_failed"), Value::Null));
+                .unwrap_or_else(|_| (Err(api::failure("service_worker_failed")), Value::Null));
             t.diagnostic = diagnostic;
             let result=result.and_then(|out|match out {
     Outcome::Json(v)=>Ok(v),
@@ -129,6 +132,7 @@ impl Engine {
     Outcome::Poll(api::Login::Confirmed{cookie,name})=>{vault::write(&cookie)?;self.cookie=cookie;self.name=name;self.qr=None;self.qr_image.clear();self.attempt=0;self.account_state="signed_in";Ok(json!({"state":"signed_in","name":self.name,"qr_image":"","attempt":0}))},
    });
             if matches!(result, Err("account_expired" | "account_required")) {
+                self.server.close();
                 self.cookie.clear();
                 self.name.clear();
                 self.qr = None;
@@ -136,9 +140,24 @@ impl Engine {
                 self.attempt = 0;
                 self.account_state = "expired";
             }
+            if let Err(code) = &result {
+                let commit_diagnostic = api::take_diagnostic();
+                if commit_diagnostic.is_object() {
+                    api::restore_diagnostic(commit_diagnostic);
+                } else if t.diagnostic.is_object() {
+                    // Restore the worker's sanitized context before appending the commit boundary.
+                    api::restore_diagnostic(t.diagnostic.clone());
+                }
+                api::boundary(code, "Engine.status.commit_boundary");
+                t.diagnostic = api::take_diagnostic();
+            }
             t.result = Some(result);
         }
-        match t.result.as_ref().ok_or("job_not_found")? {
+        match t
+            .result
+            .as_ref()
+            .ok_or_else(|| api::failure("job_not_found"))?
+        {
             Ok(v) => Ok(json!({"job":id,"status":"complete","result":v})),
             Err(e) => Ok(json!({"job":id,"status":"failed","error":e,"diagnostic":t.diagnostic})),
         }
@@ -148,30 +167,36 @@ impl Engine {
             "health" => Ok(
                 json!({"service":"bilibili","api_version":1,"version":env!("CARGO_PKG_VERSION"),"capabilities":["search","qr_login","browser_resources","recommend","following","episodes"],"media":self.server.counters()}),
             ),
-            "task.status" => self.status(args["job"].as_u64().ok_or("invalid_arguments")?),
+            "task.status" => self.status(
+                args["job"]
+                    .as_u64()
+                    .ok_or_else(|| api::failure("invalid_arguments"))?,
+            ),
             "task.cancel" => {
-                let id = args["job"].as_u64().ok_or("invalid_arguments")?;
+                let id = args["job"]
+                    .as_u64()
+                    .ok_or_else(|| api::failure("invalid_arguments"))?;
                 if self.task.as_ref().is_none_or(|t| t.id != id) {
-                    return Err("job_not_found");
+                    return Err(api::failure("job_not_found"));
                 }
                 self.cancel();
                 Ok(json!({}))
             }
             "search" => {
                 if self.cookie.is_empty() {
-                    return Err("account_required");
+                    return Err(api::failure("account_required"));
                 }
                 let query = api::text(args, "query", 100)?.trim().to_string();
                 let page = args
                     .get("page")
-                    .map(|v| v.as_u64().ok_or("invalid_arguments"))
+                    .map(|v| v.as_u64().ok_or_else(|| api::failure("invalid_arguments")))
                     .transpose()?
                     .unwrap_or(1);
                 if query.is_empty()
                     || query.chars().any(char::is_control)
                     || !(1..=1000).contains(&page)
                 {
-                    return Err("invalid_arguments");
+                    return Err(api::failure("invalid_arguments"));
                 }
                 let cookie = self.cookie.clone();
                 self.begin(method, move |c| {
@@ -181,7 +206,7 @@ impl Engine {
             "recommend" | "following" => {
                 let cookie = self.cookie.clone();
                 if cookie.is_empty() {
-                    return Err("account_required");
+                    return Err(api::failure("account_required"));
                 }
                 let fresh = args.get("fresh").and_then(Value::as_u64).unwrap_or(1);
                 let offset = args
@@ -190,7 +215,7 @@ impl Engine {
                     .unwrap_or("")
                     .to_owned();
                 if !(1..=1_000_000).contains(&fresh) || !feed::cursor(&offset) {
-                    return Err("invalid_arguments");
+                    return Err(api::failure("invalid_arguments"));
                 }
                 let following = method == "following";
                 self.begin(method, move |c| {
@@ -214,7 +239,7 @@ impl Engine {
             }),
             "account.login" => {
                 if self.account_state == "signed_in" {
-                    return Err("already_signed_in");
+                    return Err(api::failure("already_signed_in"));
                 }
                 let reply = self.begin(method, move |c| {
                     let (k, image) = api::qr(&c)?;
@@ -227,15 +252,20 @@ impl Engine {
             }
             "account.poll" => {
                 if args["attempt"].as_u64() != Some(self.attempt) {
-                    return Err("login_not_found");
+                    return Err(api::failure("login_not_found"));
                 }
-                let key = self.qr.clone().ok_or("login_not_found")?;
+                let key = self
+                    .qr
+                    .clone()
+                    .ok_or_else(|| api::failure("login_not_found"))?;
                 self.begin(method, move |c| Ok(Outcome::Poll(api::poll(&key, &c)?)))
             }
             "account.cancel" => {
-                let attempt = args["attempt"].as_u64().ok_or("invalid_arguments")?;
+                let attempt = args["attempt"]
+                    .as_u64()
+                    .ok_or_else(|| api::failure("invalid_arguments"))?;
                 if attempt != self.attempt {
-                    return Err("login_not_found");
+                    return Err(api::failure("login_not_found"));
                 }
                 if self
                     .task
@@ -260,7 +290,7 @@ impl Engine {
                 let id = api::text(args, "bvid", 12)?.to_owned();
                 let origin = api::text(args, "origin", 200)?.to_owned();
                 if !api::bvid(&id) || !resource::origin(&origin) {
-                    return Err("invalid_arguments");
+                    return Err(api::failure("invalid_arguments"));
                 }
                 let cid = args
                     .get("cid")
@@ -271,7 +301,7 @@ impl Engine {
                                     && s.len() <= 20
                                     && s.bytes().all(|b| b.is_ascii_digit())
                             })
-                            .ok_or("invalid_arguments")
+                            .ok_or_else(|| api::failure("invalid_arguments"))
                     })
                     .transpose()?
                     .map(str::to_owned);
@@ -286,11 +316,15 @@ impl Engine {
                 Ok(reply)
             }
             "playback.suspend" | "playback.resume" => self.server.control(
-                args["session"].as_u64().ok_or("invalid_arguments")?,
+                args["session"]
+                    .as_u64()
+                    .ok_or_else(|| api::failure("invalid_arguments"))?,
                 method == "playback.resume",
             ),
             "playback.close" => {
-                let id = args["session"].as_u64().ok_or("invalid_arguments")?;
+                let id = args["session"]
+                    .as_u64()
+                    .ok_or_else(|| api::failure("invalid_arguments"))?;
                 self.server.control(id, false)?;
                 self.server.close();
                 Ok(json!({}))
@@ -305,7 +339,7 @@ impl Engine {
                 self.clear_qr();
                 Ok(json!({"suspended":true}))
             }
-            _ => Err("unsupported_method"),
+            _ => Err(api::failure("unsupported_method")),
         }
     }
 }
@@ -345,14 +379,18 @@ fn main() {
         let Ok(v) = serde_json::from_slice::<Value>(&line) else {
             break;
         };
+        let _ = api::take_diagnostic();
         let result = if v["version"] != 1 || !v["args"].is_object() {
-            Err("invalid_arguments")
+            Err(api::failure("invalid_arguments"))
         } else {
             engine.call(v["method"].as_str().unwrap_or(""), &v["args"])
         };
         let reply = match result {
             Ok(data) => json!({"version":1,"id":v["id"],"ok":true,"data":data}),
-            Err(code) => json!({"version":1,"id":v["id"],"ok":false,"error":{"code":code}}),
+            Err(code) => {
+                api::boundary(code, "main.dispatch_boundary");
+                json!({"version":1,"id":v["id"],"ok":false,"error":{"code":code,"diagnostic":api::take_diagnostic()}})
+            }
         };
         let out = std::io::stdout();
         let mut out = out.lock();
@@ -365,6 +403,41 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn expired_account_closes_existing_media() {
+        let mut e = Engine::new().unwrap();
+        e.server
+            .open(
+                api::Media {
+                    url: "https://upos.bilivideo.com/fixture".into(),
+                    size: 100,
+                    title: "fixture".into(),
+                    duration: 1.,
+                    quality: 32,
+                    bvid: "BV1oJ41137oE".into(),
+                    cid: "1".into(),
+                    entries: json!({}),
+                },
+                "http://tauri.localhost".into(),
+                99,
+            )
+            .unwrap();
+        e.cookie = "fixture".into();
+        e.begin("following", |_| Err("account_required")).unwrap();
+        while !e
+            .task
+            .as_ref()
+            .unwrap()
+            .worker
+            .as_ref()
+            .unwrap()
+            .is_finished()
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(e.status(1).unwrap()["status"], "failed");
+        assert_eq!(e.server.control(99, true), Err("session_not_found"));
+    }
     #[test]
     fn content_requires_login_before_spawning_any_network_work() {
         let mut e = Engine::new().unwrap();
@@ -400,7 +473,12 @@ mod tests {
         }
         let result = e.status(j["job"].as_u64().unwrap()).unwrap();
         assert_eq!(result["error"], "source_proxy_failed");
-        assert_eq!(result["diagnostic"], json!({"exception_type":"proxy"}));
+        assert_eq!(result["diagnostic"]["exception_type"], "proxy");
+        assert_eq!(result["diagnostic"]["stack"][0]["file"], "main.rs");
+        assert_eq!(
+            result["diagnostic"]["stack"][1]["function"],
+            "Engine.begin.worker_boundary"
+        );
         assert!(!result.to_string().contains("secret"));
         let j = e
             .begin("search", |_| Err("invalid_source_response"))
@@ -416,7 +494,15 @@ mod tests {
         {
             std::thread::yield_now();
         }
-        assert!(e.status(j["job"].as_u64().unwrap()).unwrap()["diagnostic"].is_null());
+        let failure = e.status(j["job"].as_u64().unwrap()).unwrap();
+        assert_eq!(
+            failure["diagnostic"]["exception_type"],
+            "invalid_source_response"
+        );
+        assert_eq!(
+            failure["diagnostic"]["stack"][0]["function"],
+            "Engine.begin.worker_boundary"
+        );
     }
     #[test]
     fn cancelled_work_counts_until_finished_and_cannot_commit() {

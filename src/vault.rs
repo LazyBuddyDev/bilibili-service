@@ -1,4 +1,4 @@
-use crate::api::Result;
+use crate::api::{self, Result};
 use windows_sys::Win32::{
     Foundation::{ERROR_NOT_FOUND, GetLastError},
     Security::Credentials::*,
@@ -18,7 +18,7 @@ fn target() -> Result<Vec<u16>> {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
-        return Err("invalid_credential_scope");
+        return Err(api::failure("invalid_credential_scope"));
     }
     Ok(format!("LazyBuddy/bilibili/{scope}")
         .encode_utf16()
@@ -33,7 +33,7 @@ pub fn read() -> Result<Option<String>> {
             return if GetLastError() == ERROR_NOT_FOUND {
                 Ok(None)
             } else {
-                Err("credential_read_failed")
+                Err(api::failure("credential_read_failed"))
             };
         }
         let result = if p.is_null()
@@ -41,14 +41,14 @@ pub fn read() -> Result<Option<String>> {
             || (*p).CredentialBlobSize > 4096
             || (*p).CredentialBlob.is_null()
         {
-            Err("credential_read_failed")
+            Err(api::failure("credential_read_failed"))
         } else {
             String::from_utf8(
                 std::slice::from_raw_parts((*p).CredentialBlob, (*p).CredentialBlobSize as usize)
                     .to_vec(),
             )
             .map(Some)
-            .map_err(|_| "credential_read_failed")
+            .map_err(|_| api::failure("credential_read_failed"))
         };
         CredFree(p.cast());
         result
@@ -56,7 +56,7 @@ pub fn read() -> Result<Option<String>> {
 }
 pub fn write(cookie: &str) -> Result<()> {
     if cookie.is_empty() || cookie.len() > 4096 || cookie.contains(['\r', '\n']) {
-        return Err("credential_save_failed");
+        return Err(api::failure("credential_save_failed"));
     }
     let mut t = target()?;
     let mut blob = cookie.as_bytes().to_vec();
@@ -67,7 +67,7 @@ pub fn write(cookie: &str) -> Result<()> {
     c.CredentialBlob = blob.as_mut_ptr();
     c.Persist = CRED_PERSIST_LOCAL_MACHINE;
     if unsafe { CredWriteW(&c, 0) } == 0 {
-        Err("credential_save_failed")
+        Err(api::failure("credential_save_failed"))
     } else {
         Ok(())
     }
@@ -77,7 +77,7 @@ pub fn delete() -> Result<()> {
     if unsafe { CredDeleteW(t.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0
         && unsafe { GetLastError() } != ERROR_NOT_FOUND
     {
-        Err("credential_save_failed")
+        Err(api::failure("credential_save_failed"))
     } else {
         Ok(())
     }

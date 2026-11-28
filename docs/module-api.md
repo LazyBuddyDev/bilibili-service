@@ -1,6 +1,6 @@
 # Bilibili service API
 
-Stdin/stdout JSON-lines protocol v1, 64 KiB input limit. Envelope: `{ "version":1, "id":"request", "method":"health", "args":{} }`. Successful replies contain `ok:true,data`; failures contain only a bounded stable `error.code`. The service writes no logs. Private cookies and upstream signed addresses never appear in replies.
+Stdin/stdout JSON-lines protocol v1, 64 KiB input limit. Envelope: `{ "version":1, "id":"request", "method":"health", "args":{} }`. Successful replies contain `ok:true,data`; failures contain a bounded stable `error.code` and sanitized `error.diagnostic`. The service writes no logs. Private cookies and upstream signed addresses never appear in replies.
 
 ## Methods
 
@@ -31,5 +31,9 @@ Earlier live verification covered QR confirmation/secure save/new-process restor
 Version 0.1.4 adds mandatory login for recommendation/search/following. Fifteen service unit tests and an anonymous installed-package rejection check passed; no content job is created before login. Host fixture tests cover login/expiry, shared controls, seek/retry and hidden lifecycle. The reported BV1Jjsw6qEpx returned HTTP 412 anonymously at video details; current authenticated playback of that video remains unverified.
 
 Failed asynchronous tasks include a bounded `diagnostic` object: fixed `stage`, fixed network `exception_type` and optional numeric `http_status`. It never contains exception text, request parameters, URLs, cookies or proxy addresses. The host records the failure against the initiating method once. Network failures distinguish TLS, proxy, DNS, connection and HTTP response failures; HTTP 412 requires official verification and is not retried.
+
+All explicit source/validation/credential errors carry a tracked caller file basename and line in `stack` (at most six frames). The `error_origin` frame marks the actual failure construction site; functions ending in `_boundary` mark explicit worker/commit/dispatch boundaries, not a captured runtime backtrace. Worker panics report only the join boundary and stable `service_worker_failed`, without panic payloads. No paths or local variables are included. Media handlers retain only the latest sanitized failure, consumed once as `health.data.media.diagnostic` or playback open/suspend/resume `data.diagnostic`; `null` means no retained failure. Its stage is `media`. The host persists these diagnostics during existing visible requests, without adding hidden polling.
+
+Account expiration destroys the current media capability as well as clearing in-memory identity; it does not delete the scoped saved credential.
 
 `recommend`, `search` and `following` require a restored or confirmed login. Without an in-memory authenticated session they return `account_required` synchronously, before starting a task or making network requests. Logout/expiry clears the session; the host hides previous account content until login is confirmed again.
